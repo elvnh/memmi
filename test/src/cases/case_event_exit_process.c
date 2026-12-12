@@ -9,14 +9,15 @@ void test_case_main(Pid pid, Ipc ipc)
     send_command_async(ipc, cmd_exit_process(123));
 
     // First we should receive an event reporting that the main thread has exited.
-    memmi_DebugEvent event = memmi_wait_for_debug_event(proc, MEMMI_CONTINUE_UNHANDLED);
+    memmi_DebugEvent event = memmi_wait_for_debug_event(proc, (memmi_DebugEvent){0}, MEMMI_CONTINUE_UNHANDLED);
     REQUIRE(event.status == MEMMI_OK);
     REQUIRE(event.kind == MEMMI_DEBUG_EVENT_THREAD_EXITED);
     REQUIRE(event.as.exit_code == 123);
 
     // Next, an event reporting that the entire process has exited should be reported.
-    event = memmi_wait_for_debug_event(proc, MEMMI_CONTINUE_UNHANDLED);
-    REQUIRE(event.status == MEMMI_OK);
-    REQUIRE(event.kind == MEMMI_DEBUG_EVENT_PROCESS_EXITED);
-    REQUIRE(event.as.exit_code == 123);
+    // NOTE: this is no longer the case
+    /* event = memmi_wait_for_debug_event(proc, event, MEMMI_CONTINUE_UNHANDLED); */
+    /* REQUIRE(event.status == MEMMI_OK); */
+    /* REQUIRE(event.kind == MEMMI_DEBUG_EVENT_PROCESS_EXITED); */
+    /* REQUIRE(event.as.exit_code == 123); */
 }

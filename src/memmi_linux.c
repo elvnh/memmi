@@ -865,6 +865,9 @@ typedef struct {
 
 #define memmi_lnx_signal_code_from_ptrace_event(e) (SIGTRAP | ((unsigned int)(e)) << 8)
 
+#define MEMMI_LNX_EVENT_SI_CODE(event) ((event).data[0])
+#define MEMMI_LNX_EVENT_SI_SIGNO(event) ((event).data[1])
+
 static memmi_lnx_DebugEventResult memmi_lnx_siginfo_to_memmi_event(int waitpid_status,
     siginfo_t sig_info, pid_t id_of_affected_thread)
 {
@@ -949,6 +952,9 @@ static memmi_lnx_DebugEventResult memmi_lnx_siginfo_to_memmi_event(int waitpid_s
             }
         } break;
     }
+
+    MEMMI_LNX_EVENT_SI_CODE(result.data) = sig_info.si_code;
+    MEMMI_LNX_EVENT_SI_SIGNO(result.data) = sig_info.si_signo;
 
     return result;
 }
@@ -1725,7 +1731,6 @@ static memmi_lnx_DebugEventResult memmi_lnx_wait_for_debug_event(memmi_Process p
 {
     memmi_lnx_DebugEventResult result = memmi_zero_struct(memmi_lnx_DebugEventResult);
 
-    memmi_lnx_ProcessData *proc_data = memmi_lnx_get_process_data(proc);
     pid_t pid = memmi_lnx_get_native_pid(proc);
 
     int waitpid_flags = MEMMI_LNX_WAITPID_FLAGS;
@@ -1763,10 +1768,6 @@ static memmi_lnx_DebugEventResult memmi_lnx_wait_for_debug_event(memmi_Process p
                     result.status = memmi_lnx_errno_to_memmi_status(errno);
                 } else {
                     result = memmi_lnx_siginfo_to_memmi_event(status, sig_info, id_of_affected_thread);
-
-                    proc_data->previous_signal.has_value = true;
-                    proc_data->previous_signal.sig_info = sig_info;
-                    proc_data->previous_signal.receiver_tid = id_of_affected_thread;
                 }
             }
         }
@@ -1778,86 +1779,67 @@ static memmi_lnx_DebugEventResult memmi_lnx_wait_for_debug_event(memmi_Process p
 // TODO: allow waiting for events in specific thread
 // TODO: allowing users to pass on events to tracee
 // TODO: clean up this function
-memmi_DebugEvent memmi_wait_for_debug_event(memmi_Process process, memmi_ContinueMode mode)
+memmi_DebugEvent memmi_wait_for_debug_event(memmi_Process process, memmi_DebugEvent prev_event, memmi_ContinueMode mode)
 {
     memmi_DebugEvent result = memmi_zero_struct(memmi_DebugEvent);
 
-    memmi_lnx_ProcessData *proc_data = memmi_lnx_get_process_data(process);
+    pid_t native_pid = memmi_lnx_get_native_pid(process);
 
-    if (proc_data->queued_event.has_value) {
-        result = proc_data->queued_event.data;
-        proc_data->queued_event.has_value = false;
+    memmi_Status pid_exists_result = memmi_lnx_pid_exists(native_pid);
+
+    if (pid_exists_result != MEMMI_OK) {
+        result.status = pid_exists_result;
     } else {
-        pid_t native_pid = memmi_lnx_get_native_pid(process);
-
-        memmi_Status pid_exists_result = memmi_lnx_pid_exists(native_pid);
-
-        if (pid_exists_result != MEMMI_OK) {
-            result.status = pid_exists_result;
+        // TODO: do we need to check that all threads are traced by us too?
+        if (!memmi_lnx_thread_is_traced_by_us(native_pid)) {
+            // TODO: special error code for when not attached
+            result.status = MEMMI_INSUFFICIENT_PERMISSIONS;
         } else {
-            // TODO: do we need to check that all threads are traced by us too?
-            if (!memmi_lnx_thread_is_traced_by_us(native_pid)) {
-                // TODO: special error code for when not attached
-                result.status = MEMMI_INSUFFICIENT_PERMISSIONS;
-            } else {
-                if ((mode == MEMMI_CONTINUE_UNHANDLED) && proc_data->previous_signal.has_value) {
+            if (prev_event.kind != MEMMI_DEBUG_EVENT_NONE) {
+                int32_t previous_signal = MEMMI_LNX_EVENT_SI_SIGNO(prev_event);
+
+                if (mode == MEMMI_CONTINUE_UNHANDLED) {
                     // If the last signal was unhandled by the debugger, pass it onto the thread to
                     // which it was sent.
-                    pid_t receiver_of_signal = proc_data->previous_signal.receiver_tid;
-                    void *sig = (void *)(uintptr_t)proc_data->previous_signal.sig_info.si_signo;
+                    pid_t receiver_of_signal = (pid_t)prev_event.id_of_affected_thread;
+                    void *sig = (void *)(uintptr_t)previous_signal;
 
                     ptrace(PTRACE_CONT, receiver_of_signal, 0, sig);
                 }
+            }
 
-                memmi_resume_process(process);
 
-                bool process_exited = false;
+            memmi_resume_process(process);
 
-                /* When running test cases via the test runner, there seems to be a bug caused by the
-                 * debugger process reaping the zombie debuggee process after it has exited, rather than
-                 * the test runner reaping it. This results in the next case that is running failing to
-                 * connect to the debuggee process via IPC. I can't figure out what causes this, so to
-                 * get around it, we'll avoid reaping the debuggee process if running via the test
-                 * runner, and simply report that the process no longer exists. */
-                #if defined(MEMMI_TEST_MODE)
-                {
-                    int exit_signal_code = memmi_lnx_signal_code_from_ptrace_event(PTRACE_EVENT_EXIT);
+            bool process_exited = false;
 
-                    process_exited = proc_data->previous_signal.has_value
-                        && (proc_data->previous_signal.sig_info.si_code == exit_signal_code);
+            /* When running test cases via the test runner, there seems to be a bug caused by the
+             * debugger process reaping the zombie debuggee process after it has exited, rather than
+             * the test runner reaping it. This results in the next case that is running failing to
+             * connect to the debuggee process via IPC. I can't figure out what causes this, so to
+             * get around it, we'll avoid reaping the debuggee process if running via the test
+             * runner, and simply report that the process no longer exists. */
+            #if defined(MEMMI_TEST_MODE)
+            {
+                int exit_signal_code = memmi_lnx_signal_code_from_ptrace_event(PTRACE_EVENT_EXIT);
 
-                    if (process_exited) {
-                        result.status = MEMMI_NO_SUCH_PROCESS;
-                    }
+                process_exited = (prev_event.kind != MEMMI_DEBUG_EVENT_NONE)
+                    && MEMMI_LNX_EVENT_SI_CODE(prev_event) == exit_signal_code;
+
+                if (process_exited) {
+                    result.status = MEMMI_NO_SUCH_PROCESS;
                 }
-                #endif
+            }
+            #endif
 
-                if (!process_exited) {
-                    memmi_lnx_DebugEventResult event_result =
-                        memmi_lnx_wait_for_debug_event(process, MEMMI_LNX_WAITPID_HANG);
+            if (!process_exited) {
+                memmi_lnx_DebugEventResult event_result =
+                    memmi_lnx_wait_for_debug_event(process, MEMMI_LNX_WAITPID_HANG);
 
-                    if (event_result.status != MEMMI_OK) {
-                        result.status = event_result.status;
-                    } else if (!event_result.should_ignore) {
-                        result = event_result.data;
-
-                        // If this was the main thread that exited, report both the thread and
-                        // the entire process as exiting.
-                        bool main_thread_exited =
-                            result.kind == MEMMI_DEBUG_EVENT_THREAD_EXITED
-                            && (result.id_of_affected_thread == process.pid);
-
-                        // TODO: get rid of this behaviour
-                        if (main_thread_exited) {
-                            // TODO: helper functions for enqueueing/dequeueing events
-                            memmi_DebugEvent queued_event = result;
-                            queued_event.kind = MEMMI_DEBUG_EVENT_PROCESS_EXITED;
-                            proc_data->queued_event.data = queued_event;
-                            proc_data->queued_event.has_value = true;
-                        }
-                    }
-
-
+                if (event_result.status != MEMMI_OK) {
+                    result.status = event_result.status;
+                } else if (!event_result.should_ignore) {
+                    result = event_result.data;
                 }
             }
         }
