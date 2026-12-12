@@ -149,7 +149,7 @@ Pid get_self_pid()
 /* Utilities for writing test cases */
 void helper_test_write_breakpoint(Pid pid, Ipc ipc, uint32_t index, memmi_BreakpointLength length)
 {
-    memmi_Process proc = memmi_open_process(pid, memmi_default_allocator()).process;
+    memmi_Process proc = memmi_open_process(pid).process;
 
     Response res = send_command(ipc, cmd_declare_variable(val_int32(123)));
     assert(res.kind == RES_VARIABLE_INFO);
