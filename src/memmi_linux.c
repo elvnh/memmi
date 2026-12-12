@@ -22,19 +22,6 @@
 #define MEMMI_LNX_WAITPID_FLAGS (__WALL | __WNOTHREAD)
 
 typedef struct {
-    struct {
-        bool has_value;
-        memmi_DebugEvent data;
-    } queued_event;
-
-    struct {
-        bool has_value;
-        siginfo_t sig_info;
-        pid_t receiver_tid;
-    } previous_signal;
-} memmi_lnx_ProcessData;
-
-typedef struct {
     memmi_String value;
     bool ok;
 } memmi_lnx_ProcessName;
@@ -63,15 +50,6 @@ pid_t gettid(void);
 /***************************/
 /* Common helper functions */
 /***************************/
-static memmi_lnx_ProcessData *memmi_lnx_get_process_data(memmi_Process process)
-{
-    MEMMI_ASSERT(process.data);
-
-    memmi_lnx_ProcessData *result = (memmi_lnx_ProcessData *)process.data;
-
-    return result;
-}
-
 static pid_t memmi_lnx_get_native_pid(memmi_Process proc)
 {
     pid_t result = (pid_t)proc.pid;
@@ -962,7 +940,7 @@ static memmi_lnx_DebugEventResult memmi_lnx_siginfo_to_memmi_event(int waitpid_s
 /**********************/
 /* API implementation */
 /**********************/
-memmi_OpenProcess memmi_open_process(memmi_PID pid, memmi_Allocator allocator)
+memmi_OpenProcess memmi_open_process(memmi_PID pid)
 {
     memmi_OpenProcess result = memmi_zero_struct(memmi_OpenProcess);
 
@@ -971,16 +949,7 @@ memmi_OpenProcess memmi_open_process(memmi_PID pid, memmi_Allocator allocator)
     if (pid_exists_result != MEMMI_OK) {
         result.status = pid_exists_result;
     } else {
-        memmi_lnx_ProcessData *proc_data = memmi_allocate(allocator, memmi_lnx_ProcessData, 1);
-
-        if (!proc_data) {
-            result.status = MEMMI_ALLOCATION_FAILED;
-        } else {
-            *proc_data = memmi_zero_struct(memmi_lnx_ProcessData);
-            result.process.data = proc_data;
-            result.process.pid = pid;
-        }
-
+        result.process.pid = pid;
     }
 
     return result;
@@ -1144,13 +1113,10 @@ memmi_ProcessList memmi_get_running_processes(memmi_Allocator allocator)
     return result;
 }
 
-void memmi_close_process(memmi_Process process, memmi_Allocator allocator)
+void memmi_close_process(memmi_Process process)
 {
-    if (!memmi_process_is_null(process)) {
-        memmi_lnx_ProcessData *proc_data = memmi_lnx_get_process_data(process);
-
-        memmi_deallocate(allocator, proc_data, 1);
-    }
+    // no-op on Linux
+    (void)process;
 }
 
 memmi_ReadMemory memmi_read_memory(memmi_Process process, void *dst, uintptr_t address, size_t size)
