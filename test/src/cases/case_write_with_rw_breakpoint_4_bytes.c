@@ -22,7 +22,7 @@ void test_case_main(Pid pid, Ipc ipc)
     send_command_async(ipc, cmd_set_variable(var.id, val_int32(0)));
 
     memmi_DebugEvent event = memmi_wait_for_debug_event(
-        proc, MEMMI_CONTINUE_UNHANDLED, MEMMI_TIMEOUT_INFINITE);
+        proc, MEMMI_CONTINUE_UNHANDLED);
     REQUIRE(event.status == MEMMI_OK);
     REQUIRE(event.kind == MEMMI_DEBUG_EVENT_BREAKPOINT);
     REQUIRE(event.as.breakpoint.breakpoint_index == index);

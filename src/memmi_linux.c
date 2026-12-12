@@ -860,7 +860,6 @@ static memmi_lnx_Region memmi_lnx_parse_memory_region(char *line, size_t length)
 typedef struct {
     memmi_Status status;
     bool should_ignore;
-    bool timed_out;
     memmi_DebugEvent data;
 } memmi_lnx_DebugEventResult;
 
@@ -1744,7 +1743,6 @@ static memmi_lnx_DebugEventResult memmi_lnx_wait_for_debug_event(memmi_Process p
         MEMMI_ASSERT(0 && "TODO: report error");
     } else if (id_of_affected_thread == 0) {
         MEMMI_ASSERT(hang == MEMMI_LNX_WAITPID_NO_HANG);
-        result.timed_out = true;
     } else {
         // waitpid(-1, ...) will wait on any children, not just tracees,
         // including threads of the client process. We'll check that this thread
@@ -1780,7 +1778,7 @@ static memmi_lnx_DebugEventResult memmi_lnx_wait_for_debug_event(memmi_Process p
 // TODO: allow waiting for events in specific thread
 // TODO: allowing users to pass on events to tracee
 // TODO: clean up this function
-memmi_DebugEvent memmi_wait_for_debug_event(memmi_Process process, memmi_ContinueMode mode, int32_t timeout)
+memmi_DebugEvent memmi_wait_for_debug_event(memmi_Process process, memmi_ContinueMode mode)
 {
     memmi_DebugEvent result = memmi_zero_struct(memmi_DebugEvent);
 
@@ -1813,20 +1811,6 @@ memmi_DebugEvent memmi_wait_for_debug_event(memmi_Process process, memmi_Continu
 
                 memmi_resume_process(process);
 
-                // TODO: this is a hack to get around the fact that there seemingly is no way to waitpid
-                // with a timeout. Investigate whether this can be done.
-                int32_t poll_frequency_ms = 10;
-                int32_t repeat_count = MEMMI_MAX(1, timeout / poll_frequency_ms);
-
-                memmi_lnx_WaitpidHang waitpid_mode = memmi_zero_enum(memmi_lnx_WaitpidHang);
-
-                if (timeout == MEMMI_TIMEOUT_INFINITE) {
-                    waitpid_mode = MEMMI_LNX_WAITPID_HANG;
-                    repeat_count = 1;
-                } else {
-                    waitpid_mode = MEMMI_LNX_WAITPID_NO_HANG;
-                }
-
                 bool process_exited = false;
 
                 /* When running test cases via the test runner, there seems to be a bug caused by the
@@ -1849,37 +1833,22 @@ memmi_DebugEvent memmi_wait_for_debug_event(memmi_Process process, memmi_Continu
                 #endif
 
                 if (!process_exited) {
-                    bool timed_out = false;
+                    memmi_lnx_DebugEventResult event_result =
+                        memmi_lnx_wait_for_debug_event(process, MEMMI_LNX_WAITPID_HANG);
 
-                    for (int32_t i = 0; i < repeat_count; ++i) {
-                        memmi_lnx_DebugEventResult event_result =
-                            memmi_lnx_wait_for_debug_event(process, waitpid_mode);
+                    if (event_result.status != MEMMI_OK) {
+                        result.status = event_result.status;
+                    } else if (!event_result.should_ignore) {
+                        result = event_result.data;
 
-                        timed_out = event_result.timed_out;
+                        // If this was the main thread that exited, report both the thread and
+                        // the entire process as exiting.
+                        bool main_thread_exited =
+                            result.kind == MEMMI_DEBUG_EVENT_THREAD_EXITED
+                            && (result.id_of_affected_thread == process.pid);
 
-                        if (!event_result.timed_out) {
-                            if (event_result.status != MEMMI_OK) {
-                                result.status = event_result.status;
-                                break;
-                            } else if (!event_result.should_ignore) {
-                                result = event_result.data;
-                                break;
-                            }
-                        } else if (i != (repeat_count - 1)) {
-                            usleep((uint32_t)poll_frequency_ms * 1000);
-                        }
-                    }
-
-                    if (timed_out) {
-                        // The process should always leave this function in a suspended state.
-                        // TODO: this will create an event
-                        result.status = memmi_suspend_process(process);
-                    } else if ((result.status == MEMMI_OK) && (result.kind == MEMMI_DEBUG_EVENT_THREAD_EXITED)) {
-                        bool main_thread_exited = result.id_of_affected_thread == process.pid;
-
+                        // TODO: get rid of this behaviour
                         if (main_thread_exited) {
-                            // If this was the main thread that exited, report both the thread and
-                            // the entire process as exiting.
                             // TODO: helper functions for enqueueing/dequeueing events
                             memmi_DebugEvent queued_event = result;
                             queued_event.kind = MEMMI_DEBUG_EVENT_PROCESS_EXITED;
@@ -1887,48 +1856,13 @@ memmi_DebugEvent memmi_wait_for_debug_event(memmi_Process process, memmi_Continu
                             proc_data->queued_event.has_value = true;
                         }
                     }
+
+
                 }
-
-                #if 0
-                // Keep checking for debug events without hanging in case any more were queued.
-                if (event_result.status == MEMMI_OK) {
-                    if (event_result.status != MEMMI_OK) {
-                        result.status = event_result.status;
-                    } else if (!event_result.should_ignore) {
-                        memmi_DebugEvent *event_node = memmi_allocate(allocator, memmi_DebugEvent, 1);
-                        *event_node = event_result.data;
-
-                        memmi_sl_push_back(&result, event_node);
-                    }
-
-                    if (event_result.status == MEMMI_OK) {
-                        memmi_DebugEvent prev_event = event_result.data;
-                        event_result = memmi_lnx_wait_for_debug_event(process, MEMMI_LNX_WAITPID_NO_HANG);
-
-                        if (event_result.status == MEMMI_OK) {
-                            /* ptrace behaves in a kind of weird way when new threads are created. It
-                             * reports both the new thread being created, as well as the new thread
-                             * being suspended (since ptrace causes the new thread to always start in a
-                             * suspended state) as separate events. I believe this is the only instance
-                             * in which ptrace can report multiple events at once. To avoid having to
-                             * report multiple events, if this happens, we'll only report the thread
-                             * creation event.
-                             */
-                            bool is_stopped_new_thread =
-                                ((prev_event.kind == MEMMI_DEBUG_EVENT_NEW_THREAD_CREATED)
-                                    && (event_result.data.kind == MEMMI_DEBUG_EVENT_THREAD_STOPPED))
-                                || ((event_result.data.kind == MEMMI_DEBUG_EVENT_NEW_THREAD_CREATED)
-                                    && (prev_event.kind == MEMMI_DEBUG_EVENT_THREAD_STOPPED));
-
-                            MEMMI_ASSERT(is_stopped_new_thread
-                                && "Checking to see if ptrace can report multiple events except for this case");
-                        }
-                    }
-                }
-                #endif
             }
         }
     }
+
     return result;
 }
 
